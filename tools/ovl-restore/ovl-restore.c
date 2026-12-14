@@ -31,11 +31,83 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/vfs.h>
 #include <stdint.h>
 
+#include <linux/magic.h>
 #include <linux/overlayfs.h>
 
 enum mode { MODE_RESTORE, MODE_TEST, MODE_STATE };
+
+/*
+ * strerror() is misleading for several of the errnos this ABI documents:
+ * musl renders ENOTTY as "Not a tty" although no terminal is involved at
+ * all. Keep strerror()'s text - callers and tests match on it - and append
+ * what the ABI actually means by it.
+ *
+ * ENOTTY is what the VFS returns for an inode that is not an overlayfs
+ * inode, which is the case most worth naming.
+ *
+ * Note that ENODATA is its own errno here, not an alias: on this ABI
+ * ENODATA is 61 while EOPNOTSUPP/ENOTSUP are 95 (linux 6.1
+ * include/uapi/asm-generic/errno.h, musl 1.2.5 arch/generic/bits/errno.h),
+ * so "no data below" and "operation not supported" stay distinguishable and
+ * only the former is documented by this ABI.
+ *
+ * Returns a pointer to a static buffer: fine for reporting one error at a
+ * time, not for composing a message from two calls.
+ */
+static const char *ioctl_error(int err)
+{
+	static char buf[256];
+	const char *hint = NULL;
+	const char *raw = strerror(err);
+
+	switch (err) {
+	case ENOTTY:
+		hint = "not an overlayfs mount, or this kernel's overlayfs "
+		       "lacks the upper-layer ioctls";
+		break;
+	case EXDEV:
+		hint = "path is not on the overlay of the mount point given "
+		       "(give the overlay that contains the path)";
+		break;
+	case ENODATA:
+		hint = "no lower entry to reveal below this path";
+		break;
+	case EROFS:
+		hint = "overlay has no writable upper layer";
+		break;
+	case EINVAL:
+		hint = "malformed path (must be absolute, and its last component "
+		       "must be a name, not \"\", \".\" or \"..\")";
+		break;
+	}
+
+	if (!hint)
+		return raw;
+
+	snprintf(buf, sizeof(buf), "%s: %s", raw, hint);
+	return buf;
+}
+
+/*
+ * A mount point that is not an overlayfs mount never reaches the overlayfs
+ * ioctl handler: the VFS asks the underlying filesystem instead and that
+ * answers ENOTTY, which reads as a terminal problem. Say what is actually
+ * wrong instead. An image may mount several independent overlays (/usr,
+ * /etc, /var, ...), so name the consequence.
+ */
+static int mount_is_overlay(const char *mount_point)
+{
+	struct statfs st;
+
+	if (statfs(mount_point, &st) != 0)
+		return 1;	/* let the ioctl report the real failure */
+
+	return (unsigned long)st.f_type ==
+	       (unsigned long)OVERLAYFS_SUPER_MAGIC;
+}
 
 static void usage(const char *progname)
 {
@@ -142,6 +214,17 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (!mount_is_overlay(mount_point)) {
+		fprintf(stderr,
+			"Error: '%s' is not an overlayfs mount.\n"
+			"These ioctls only work on an overlayfs mount. A system can mount\n"
+			"several separate overlays (/usr, /etc, /var, ...): give the overlay\n"
+			"that contains the paths you are asking about, not the root mount.\n",
+			mount_point);
+		close(fd);
+		return 1;
+	}
+
 	for (i = start + 1; i < argc; i++) {
 		const char *path = argv[i];
 
@@ -149,7 +232,7 @@ int main(int argc, char **argv)
 		case MODE_STATE:
 			if (upper_state(fd, path) < 0) {
 				fprintf(stderr, "Error: %s: %s\n", path,
-					strerror(errno));
+					ioctl_error(errno));
 				errors++;
 			}
 			break;
@@ -158,7 +241,7 @@ int main(int argc, char **argv)
 				printf("Restorable: %s\n", path);
 			} else {
 				printf("Not restorable: %s (%s)\n", path,
-				       strerror(errno));
+				       ioctl_error(errno));
 				errors++;
 			}
 			break;
@@ -167,7 +250,7 @@ int main(int argc, char **argv)
 				printf("Restored: %s\n", path);
 			} else {
 				fprintf(stderr, "Error: failed to restore '%s': %s\n",
-					path, strerror(errno));
+					path, ioctl_error(errno));
 				errors++;
 			}
 			break;
